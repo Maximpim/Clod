@@ -1,0 +1,446 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'GENEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.overlaymenu"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.overlaymenu"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+          }
+          GENEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'GENEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_overlay"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.OverlayMenu">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_overlay_menu" />
+                  </service>
+              </application>
+          </manifest>
+          GENEOF
+          mkdir -p app/src/main/java/com/example/overlaymenu
+          cat > app/src/main/java/com/example/overlaymenu/MainActivity.kt <<'GENEOF'
+          package com.example.overlaymenu
+
+          import android.Manifest
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  findViewById<Button>(R.id.btnGrant).setOnClickListener {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  }
+
+                  findViewById<Button>(R.id.btnStart).setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Сначала выдайте разрешение", Toast.LENGTH_SHORT).show()
+                      } else {
+                          ContextCompat.startForegroundService(this, Intent(this, OverlayService::class.java))
+                      }
+                  }
+
+                  findViewById<Button>(R.id.btnStop).setOnClickListener {
+                      stopService(Intent(this, OverlayService::class.java))
+                  }
+              }
+          }
+          GENEOF
+          mkdir -p app/src/main/java/com/example/overlaymenu
+          cat > app/src/main/java/com/example/overlaymenu/OverlayService.kt <<'GENEOF'
+          package com.example.overlaymenu
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.LayoutInflater
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.core.app.NotificationCompat
+          import kotlin.math.abs
+
+          class OverlayService : Service() {
+
+              private lateinit var windowManager: WindowManager
+              private var rootView: View? = null
+              private lateinit var params: WindowManager.LayoutParams
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startAsForeground()
+
+                  windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val view = LayoutInflater.from(this).inflate(R.layout.overlay_root, null)
+                  rootView = view
+
+                  params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 50
+                      y = 300
+                  }
+
+                  setupDragAndToggle(view)
+                  setupSlider(view)
+                  windowManager.addView(view, params)
+              }
+
+              private fun setupDragAndToggle(view: View) {
+                  val icon = view.findViewById<View>(R.id.icon)
+                  val menu = view.findViewById<View>(R.id.menu)
+                  val slop = 10 * resources.displayMetrics.density
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+
+                  icon.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = params.x
+                              startY = params.y
+                              touchX = event.rawX
+                              touchY = event.rawY
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = event.rawX - touchX
+                              val dy = event.rawY - touchY
+                              if (abs(dx) > slop || abs(dy) > slop) moved = true
+                              if (moved) {
+                                  params.x = startX + dx.toInt()
+                                  params.y = startY + dy.toInt()
+                                  windowManager.updateViewLayout(view, params)
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) {
+                                  menu.visibility =
+                                      if (menu.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+              }
+
+              private fun setupSlider(view: View) {
+                  val label = view.findViewById<TextView>(R.id.speedLabel)
+                  val seek = view.findViewById<SeekBar>(R.id.speedSeek)
+
+                  fun valueOf(progress: Int) = 1.0f + progress / 10f
+                  fun render(value: Float) {
+                      label.text = "%s: %.1fx".format(getString(R.string.speed_title), value)
+                  }
+
+                  val saved = SpeedStore.get(this)
+                  seek.progress = ((saved - 1.0f) * 10).toInt().coerceIn(0, 40)
+                  render(saved)
+
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                          val v = valueOf(progress)
+                          render(v)
+                          SpeedStore.set(this@OverlayService, v)
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+              }
+
+              private fun startAsForeground() {
+                  val channelId = "overlay"
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(
+                          NotificationChannel(channelId, "Оверлей", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  val notification: Notification = NotificationCompat.Builder(this, channelId)
+                      .setSmallIcon(R.drawable.ic_overlay)
+                      .setContentTitle("Оверлей работает")
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, notification)
+                  }
+              }
+
+              override fun onDestroy() {
+                  rootView?.let { windowManager.removeView(it) }
+                  rootView = null
+                  super.onDestroy()
+              }
+          }
+          GENEOF
+          mkdir -p app/src/main/java/com/example/overlaymenu
+          cat > app/src/main/java/com/example/overlaymenu/SpeedStore.kt <<'GENEOF'
+          package com.example.overlaymenu
+
+          import android.content.Context
+
+          /**
+           * Хранит значение ползунка (1.0x .. 5.0x). Читать его откуда угодно:
+           * SpeedStore.get(context)
+           */
+          object SpeedStore {
+              private const val PREFS = "overlay_prefs"
+              private const val KEY = "speed"
+
+              fun get(context: Context): Float =
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(KEY, 1.0f)
+
+              fun set(context: Context, value: Float) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putFloat(KEY, value).apply()
+              }
+          }
+          GENEOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_menu.xml <<'GENEOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#E6202030" />
+              <corners android:radius="16dp" />
+          </shape>
+          GENEOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_overlay.xml <<'GENEOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp"
+              android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#6C4CF1" android:pathData="M24,24m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0" />
+              <path android:fillColor="#FFFFFF" android:pathData="M14,16h20v4H14zM14,22h20v4H14zM14,28h20v4H14z" />
+          </vector>
+          GENEOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'GENEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:gravity="center"
+              android:orientation="vertical"
+              android:padding="24dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:gravity="center"
+                  android:text="@string/hint"
+                  android:textSize="16sp" />
+
+              <Button
+                  android:id="@+id/btnGrant"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="24dp"
+                  android:text="@string/grant" />
+
+              <Button
+                  android:id="@+id/btnStart"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="@string/start" />
+
+              <Button
+                  android:id="@+id/btnStop"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="@string/stop" />
+          </LinearLayout>
+          GENEOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/overlay_root.xml <<'GENEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="wrap_content"
+              android:layout_height="wrap_content"
+              android:orientation="vertical">
+
+              <ImageView
+                  android:id="@+id/icon"
+                  android:layout_width="56dp"
+                  android:layout_height="56dp"
+                  android:src="@drawable/ic_overlay" />
+
+              <LinearLayout
+                  android:id="@+id/menu"
+                  android:layout_width="240dp"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:background="@drawable/bg_menu"
+                  android:orientation="vertical"
+                  android:padding="16dp"
+                  android:visibility="gone">
+
+                  <TextView
+                      android:id="@+id/speedLabel"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:textColor="#FFFFFF"
+                      android:textSize="16sp" />
+
+                  <SeekBar
+                      android:id="@+id/speedSeek"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:max="40" />
+              </LinearLayout>
+          </LinearLayout>
+          GENEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'GENEOF'
+          <resources>
+              <string name="app_name">Overlay Menu</string>
+              <string name="start">Запустить оверлей</string>
+              <string name="stop">Остановить оверлей</string>
+              <string name="grant">Выдать разрешение «Поверх других окон»</string>
+              <string name="hint">Нажмите на плавающую иконку, чтобы открыть меню. Иконку можно перетаскивать.</string>
+              <string name="speed_title">Скорость</string>
+          </resources>
+          GENEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'GENEOF'
+          <resources>
+              <style name="Theme.OverlayMenu" parent="Theme.AppCompat.DayNight.DarkActionBar" />
+          </resources>
+          GENEOF
+          cat > build.gradle.kts <<'GENEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          GENEOF
+          cat > gradle.properties <<'GENEOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          GENEOF
+          cat > settings.gradle.kts <<'GENEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "OverlayMenu"
+          include(":app")
+          GENEOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OverlayMenu-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
