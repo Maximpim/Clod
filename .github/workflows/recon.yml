@@ -1,0 +1,254 @@
+name: Recon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GAME_URL: ${{ secrets.GAME_URL }}
+      GH_TOKEN: ${{ github.token }}
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+    steps:
+      - name: Download game
+        run: |
+          mkdir -p work && cd work
+          pip install -q gdown
+          ID=$(printf '%s' "$GAME_URL" | grep -oE '[-A-Za-z0-9_]{25,}' | head -n1 || true)
+          if printf '%s' "$GAME_URL" | grep -q 'drive.google.com' && [ -n "$ID" ]; then
+            echo "::add-mask::$ID"
+            gdown -q "https://drive.google.com/uc?id=$ID" -O game.xapk
+          else
+            curl -sSL "$GAME_URL" -o game.xapk
+          fi
+          ls -l game.xapk
+          unzip -tq game.xapk | tail -n1
+
+      - name: Unpack
+        run: |
+          cd work
+          mkdir -p xapk && unzip -q game.xapk -d xapk
+          ls -l xapk
+          mkdir -p base cfg
+          unzip -q xapk/base.apk 'assets/bin/Data/*' -d base
+          unzip -q xapk/split_config.arm64_v8a.apk 'lib/arm64-v8a/*' -d cfg
+          ls -l base/assets/bin/Data base/assets/bin/Data/Managed/Metadata cfg/lib/arm64-v8a | head -n 60
+          mkdir -p xapk_data dp
+          unzip -q -o xapk/split_UnityDataAssetPack.apk 'assets/bin/Data/datapack.unity3d' -d dp
+          mv dp/assets/bin/Data/datapack.unity3d xapk_data/datapack.unity3d
+          ls -l xapk_data
+
+      - name: Dump police objects and main menu objects
+        run: |
+          pip install -q UnityPy
+          mkdir -p recon_out
+          cat > recon.py <<'PYEOF'
+          import os, re, sys, traceback, collections
+          import UnityPy
+
+          OUT = "recon_out"
+          os.makedirs(OUT, exist_ok=True)
+          KW = re.compile(r"police|(?<![a-z])cop(?![a-z])|swat|soldier|officer|rpg|rocket|bazooka|launcher|missile|wanted|pedestrian|npc|enemy|weapon", re.I)
+          MENU = re.compile(r"main.?menu|title|logo|version|splash|startmenu|play.?btn|play.?button|menu", re.I)
+          MAXLINES = 5000
+
+          def log(m):
+              print(m, flush=True)
+
+          def safe(fn, default=None):
+              try:
+                  return fn()
+              except Exception:
+                  return default
+
+          def ptr_obj(p):
+              for n in ("deref", "get_obj"):
+                  f = getattr(p, n, None)
+                  if f:
+                      o = safe(f)
+                      if o is not None:
+                          return o
+              return None
+
+          def read_obj(o):
+              for n in ("read", "parse_as_object"):
+                  f = getattr(o, n, None)
+                  if f:
+                      d = safe(f)
+                      if d is not None:
+                          return d
+              return None
+
+          script_cache = {}
+          def script_name(o):
+              d = read_obj(o)
+              if d is None:
+                  return None
+              sp = getattr(d, "m_Script", None)
+              if sp is None:
+                  return None
+              so = ptr_obj(sp)
+              if so is None:
+                  return None
+              key = (id(so.assets_file), so.path_id)
+              if key in script_cache:
+                  return script_cache[key]
+              s = read_obj(so)
+              n = None
+              if s is not None:
+                  n = getattr(s, "m_ClassName", None) or getattr(s, "m_Name", None)
+              script_cache[key] = n
+              return n
+
+          def process(path, tag, fp, fm, fs, fsum):
+              log("Loading %s" % path)
+              env = UnityPy.load(path)
+              objs = list(env.objects)
+              log("objects: %d" % len(objs))
+              counts = collections.Counter(o.type.name for o in objs)
+              fsum.write("== %s\n" % path)
+              for k, v in counts.most_common():
+                  fsum.write("%8d %s\n" % (v, k))
+              fsum.flush()
+
+              go_name, go_comps, otype, mono = {}, {}, {}, {}
+              tf_go, tf_parent, tf_children, go_tf = {}, {}, {}, {}
+              for o in objs:
+                  k = (id(o.assets_file), o.path_id)
+                  t = o.type.name
+                  otype[k] = t
+                  if t == "MonoBehaviour":
+                      mono[k] = o
+                  elif t == "GameObject":
+                      d = read_obj(o)
+                      if d is None:
+                          continue
+                      go_name[k] = getattr(d, "m_Name", "") or ""
+                      lst = getattr(d, "m_Components", None) or getattr(d, "m_Component", None) or []
+                      ids = []
+                      for c in lst:
+                          p = getattr(c, "component", None)
+                          if p is None and isinstance(c, (tuple, list)) and len(c) > 1:
+                              p = c[1]
+                          if p is None:
+                              p = c
+                          pid = getattr(p, "path_id", None) or getattr(p, "m_PathID", None)
+                          if pid:
+                              ids.append(pid)
+                      go_comps[k] = ids
+                  elif t == "MonoScript":
+                      d = read_obj(o)
+                      if d is not None:
+                          fs.write("%s\t%s\n" % (getattr(d, "m_Namespace", ""), getattr(d, "m_ClassName", getattr(d, "m_Name", ""))))
+                  elif t in ("Transform", "RectTransform"):
+                      d = read_obj(o)
+                      if d is None:
+                          continue
+                      af = id(o.assets_file)
+                      g = getattr(d, "m_GameObject", None)
+                      f = getattr(d, "m_Father", None)
+                      gp = getattr(g, "path_id", 0) if g is not None else 0
+                      fp_ = getattr(f, "path_id", 0) if f is not None else 0
+                      tf_go[(af, o.path_id)] = gp
+                      tf_parent[(af, o.path_id)] = fp_
+                      go_tf[(af, gp)] = o.path_id
+                      tf_children[(af, o.path_id)] = [getattr(c, "path_id", 0) for c in (getattr(d, "m_Children", None) or [])]
+              log("gameobjects: %d" % len(go_name))
+
+              def gopath(k):
+                  af, gp = k
+                  names, seen = [], 0
+                  tf = go_tf.get(k)
+                  while tf and seen < 40:
+                      g = tf_go.get((af, tf))
+                      names.append(go_name.get((af, g), "?"))
+                      tf = tf_parent.get((af, tf))
+                      seen += 1
+                  return "/".join(reversed(names)) or go_name.get(k, "?")
+
+              nfp = nfm = 0
+              for k, name in go_name.items():
+                  af = k[0]
+                  comps = []
+                  for pid in go_comps.get(k, []):
+                      ck = (af, pid)
+                      t = otype.get(ck, "?")
+                      if t == "MonoBehaviour":
+                          comps.append("MB:" + str(script_name(mono[ck]) if ck in mono else "?"))
+                      elif t not in ("Transform", "RectTransform"):
+                          comps.append(t)
+                  joined = " ".join(comps)
+                  children = []
+                  tf = go_tf.get(k)
+                  for c in tf_children.get((af, tf), [])[:25]:
+                      g = tf_go.get((af, c))
+                      children.append(go_name.get((af, g), "?"))
+                  line = "%s | %s | %s | children: %s\n" % (tag, gopath(k), " ".join(comps), ",".join(children))
+                  if (KW.search(name) or KW.search(joined)) and nfp < MAXLINES:
+                      fp.write(line); nfp += 1
+                  if (MENU.search(name) or MENU.search(joined)) and nfm < MAXLINES:
+                      fm.write(line); nfm += 1
+              fp.flush(); fm.flush()
+              log("police-like: %d, menu-like: %d" % (nfp, nfm))
+
+          def main():
+              files = [(sys.argv[i], os.path.basename(sys.argv[i])) for i in range(1, len(sys.argv))]
+              with open(OUT + "/police_like_objects.txt", "w") as fp, \
+                   open(OUT + "/menu_like_objects.txt", "w") as fm, \
+                   open(OUT + "/all_scripts.txt", "w") as fs, \
+                   open(OUT + "/type_counts.txt", "w") as fsum:
+                  for path, tag in files:
+                      try:
+                          process(path, tag, fp, fm, fs, fsum)
+                      except Exception:
+                          traceback.print_exc()
+                          fsum.write("ERROR processing %s\n%s\n" % (path, traceback.format_exc()))
+
+          main()
+          PYEOF
+          python recon.py work/base/assets/bin/Data/data.unity3d work/xapk_data/datapack.unity3d 2>&1 | tail -n 200 | tee recon_out/recon_log.txt
+        continue-on-error: true
+
+      - name: Dump game code structure
+        continue-on-error: true
+        run: |
+          mkdir -p tools cpp2il_out recon_out
+          gh api repos/SamboyCoding/Cpp2IL/releases --jq '.[0].assets[] | select(.name|test("Linux")) | .browser_download_url' | head -n1 > tools/url.txt
+          cat tools/url.txt
+          curl -sSL "$(cat tools/url.txt)" -o tools/Cpp2IL
+          chmod +x tools/Cpp2IL
+          META=work/base/assets/bin/Data/Managed/Metadata/global-metadata.dat
+          SO=work/cfg/lib/arm64-v8a/libil2cpp.so
+          mkdir -p work/gamedir
+          cp "$META" work/gamedir/global-metadata.dat
+          cp "$SO" work/gamedir/libil2cpp.so
+          set +e
+          ./tools/Cpp2IL --game-path work/gamedir --force-binary-path "$SO" --force-metadata-path "$META" --force-unity-version 2022.3.62 --output-as diffable-cs --output-root cpp2il_out > recon_out/cpp2il_log.txt 2>&1
+          echo "exit1 $?" >> recon_out/cpp2il_log.txt
+          if [ -z "$(find cpp2il_out -type f | head -n1)" ]; then
+            ./tools/Cpp2IL --game-path work/gamedir --force-binary-path "$SO" --force-metadata-path "$META" --force-unity-version 2022.3.62 --output-as diffable-cs >> recon_out/cpp2il_log.txt 2>&1
+            echo "exit2 $?" >> recon_out/cpp2il_log.txt
+          fi
+          find . -path ./work -prune -o -type d -name 'cpp2il_out*' -print >> recon_out/cpp2il_log.txt
+          tail -n 40 recon_out/cpp2il_log.txt
+
+      - name: Collect code excerpts
+        if: always()
+        run: |
+          mkdir -p recon_out/code
+          find . -path ./work -prune -o -type f -name '*.cs' -print > recon_out/all_cs_files.txt 2>/dev/null || true
+          wc -l recon_out/all_cs_files.txt
+          grep -iE 'police|/cop[A-Z_]|swat|wanted|weapon|rocket|launcher|spawn|pedestrian|npc|mainmenu|menu|gamemanager|player' recon_out/all_cs_files.txt | head -n 800 | while read -r f; do cp --parents "$f" recon_out/code/ 2>/dev/null || true; done
+          du -sh recon_out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recon-report
+          path: recon_out
+          retention-days: 3
