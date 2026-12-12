@@ -132,6 +132,34 @@ jobs:
           }
           GENEOF
           mkdir -p app/src/main/java/com/example/overlaymenu
+          cat > app/src/main/java/com/example/overlaymenu/MenuState.kt <<'GENEOF'
+          package com.example.overlaymenu
+
+          import android.content.Context
+
+          /**
+           * Хранит состояние меню. Читать значения можно откуда угодно:
+           * MenuState.getBool(context, MenuState.AIM)
+           */
+          object MenuState {
+              const val AIM = "aim"
+              const val BHOP = "autobhop"
+              const val ESP = "esp"
+              const val FOV_ON = "fovhack"
+              const val FOV_VALUE = "fov_value"
+
+              private const val PREFS = "menu_state"
+
+              private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              fun getBool(c: Context, key: String): Boolean = prefs(c).getBoolean(key, false)
+              fun setBool(c: Context, key: String, v: Boolean) = prefs(c).edit().putBoolean(key, v).apply()
+
+              fun getFov(c: Context): Int = prefs(c).getInt(FOV_VALUE, 90)
+              fun setFov(c: Context, v: Int) = prefs(c).edit().putInt(FOV_VALUE, v).apply()
+          }
+          GENEOF
+          mkdir -p app/src/main/java/com/example/overlaymenu
           cat > app/src/main/java/com/example/overlaymenu/OverlayService.kt <<'GENEOF'
           package com.example.overlaymenu
 
@@ -150,6 +178,7 @@ jobs:
           import android.view.View
           import android.view.WindowManager
           import android.widget.SeekBar
+          import android.widget.Switch
           import android.widget.TextView
           import androidx.core.app.NotificationCompat
           import kotlin.math.abs
@@ -183,7 +212,7 @@ jobs:
                   }
 
                   setupDragAndToggle(view)
-                  setupSlider(view)
+                  setupMenu(view)
                   windowManager.addView(view, params)
               }
 
@@ -231,24 +260,38 @@ jobs:
                   }
               }
 
-              private fun setupSlider(view: View) {
-                  val label = view.findViewById<TextView>(R.id.speedLabel)
-                  val seek = view.findViewById<SeekBar>(R.id.speedSeek)
-
-                  fun valueOf(progress: Int) = 1.0f + progress / 10f
-                  fun render(value: Float) {
-                      label.text = "%s: %.1fx".format(getString(R.string.speed_title), value)
+              private fun setupMenu(view: View) {
+                  fun bindSwitch(id: Int, key: String) {
+                      val sw = view.findViewById<Switch>(id)
+                      sw.isChecked = MenuState.getBool(this, key)
+                      sw.setOnCheckedChangeListener { _, checked -> MenuState.setBool(this, key, checked) }
                   }
+                  bindSwitch(R.id.swAim, MenuState.AIM)
+                  bindSwitch(R.id.swBhop, MenuState.BHOP)
+                  bindSwitch(R.id.swEsp, MenuState.ESP)
 
-                  val saved = SpeedStore.get(this)
-                  seek.progress = ((saved - 1.0f) * 10).toInt().coerceIn(0, 40)
+                  // FovHack: переключатель + слайдер 60..120
+                  val label = view.findViewById<TextView>(R.id.fovLabel)
+                  val swFov = view.findViewById<Switch>(R.id.swFov)
+                  val seek = view.findViewById<SeekBar>(R.id.fovSeek)
+
+                  fun render(v: Int) { label.text = "FovHack: $v" }
+
+                  val saved = MenuState.getFov(this).coerceIn(60, 120)
+                  seek.progress = saved - 60
                   render(saved)
+                  swFov.isChecked = MenuState.getBool(this, MenuState.FOV_ON)
+                  seek.isEnabled = swFov.isChecked
 
+                  swFov.setOnCheckedChangeListener { _, checked ->
+                      MenuState.setBool(this, MenuState.FOV_ON, checked)
+                      seek.isEnabled = checked
+                  }
                   seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                       override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                          val v = valueOf(progress)
+                          val v = 60 + progress
                           render(v)
-                          SpeedStore.set(this@OverlayService, v)
+                          MenuState.setFov(this@OverlayService, v)
                       }
                       override fun onStartTrackingTouch(sb: SeekBar?) {}
                       override fun onStopTrackingTouch(sb: SeekBar?) {}
@@ -283,41 +326,12 @@ jobs:
               }
           }
           GENEOF
-          mkdir -p app/src/main/java/com/example/overlaymenu
-          cat > app/src/main/java/com/example/overlaymenu/SpeedStore.kt <<'GENEOF'
-          package com.example.overlaymenu
-
-          import android.content.Context
-
-          /**
-           * Хранит значение ползунка (1.0x .. 5.0x). Читать его откуда угодно:
-           * SpeedStore.get(context)
-           */
-          object SpeedStore {
-              private const val PREFS = "overlay_prefs"
-              private const val KEY = "speed"
-
-              fun get(context: Context): Float =
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat(KEY, 1.0f)
-
-              fun set(context: Context, value: Float) {
-                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putFloat(KEY, value).apply()
-              }
-          }
-          GENEOF
-          mkdir -p app/src/main/res/drawable
-          cat > app/src/main/res/drawable/bg_menu.xml <<'GENEOF'
-          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-              <solid android:color="#E6202030" />
-              <corners android:radius="16dp" />
-          </shape>
-          GENEOF
           mkdir -p app/src/main/res/drawable
           cat > app/src/main/res/drawable/ic_overlay.xml <<'GENEOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="48dp" android:height="48dp"
               android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#6C4CF1" android:pathData="M24,24m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0" />
+              <path android:fillColor="#E53935" android:pathData="M24,24m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0" />
               <path android:fillColor="#FFFFFF" android:pathData="M14,16h20v4H14zM14,22h20v4H14zM14,28h20v4H14z" />
           </vector>
           GENEOF
@@ -372,29 +386,124 @@ jobs:
                   android:layout_height="56dp"
                   android:src="@drawable/ic_overlay" />
 
+              <!-- Высота меню 360dp, weightSum 16: красные полосы по 1/16 высоты -->
               <LinearLayout
                   android:id="@+id/menu"
-                  android:layout_width="240dp"
-                  android:layout_height="wrap_content"
+                  android:layout_width="260dp"
+                  android:layout_height="360dp"
                   android:layout_marginTop="8dp"
-                  android:background="@drawable/bg_menu"
+                  android:background="#555555"
                   android:orientation="vertical"
-                  android:padding="16dp"
-                  android:visibility="gone">
+                  android:visibility="gone"
+                  android:weightSum="16">
 
-                  <TextView
-                      android:id="@+id/speedLabel"
-                      android:layout_width="wrap_content"
-                      android:layout_height="wrap_content"
-                      android:textColor="#FFFFFF"
-                      android:textSize="16sp" />
-
-                  <SeekBar
-                      android:id="@+id/speedSeek"
+                  <View
                       android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="8dp"
-                      android:max="40" />
+                      android:layout_height="0dp"
+                      android:layout_weight="1"
+                      android:background="#E53935" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="14"
+                      android:gravity="center_vertical"
+                      android:orientation="vertical"
+                      android:paddingStart="16dp"
+                      android:paddingEnd="16dp">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal"
+                          android:paddingTop="8dp"
+                          android:paddingBottom="8dp">
+                          <TextView
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="Aim"
+                              android:textColor="#FFFFFF"
+                              android:textSize="18sp" />
+                          <Switch
+                              android:id="@+id/swAim"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal"
+                          android:paddingTop="8dp"
+                          android:paddingBottom="8dp">
+                          <TextView
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="AutoBhop"
+                              android:textColor="#FFFFFF"
+                              android:textSize="18sp" />
+                          <Switch
+                              android:id="@+id/swBhop"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal"
+                          android:paddingTop="8dp"
+                          android:paddingBottom="8dp">
+                          <TextView
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="Esp"
+                              android:textColor="#FFFFFF"
+                              android:textSize="18sp" />
+                          <Switch
+                              android:id="@+id/swEsp"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:gravity="center_vertical"
+                          android:orientation="horizontal"
+                          android:paddingTop="8dp">
+                          <TextView
+                              android:id="@+id/fovLabel"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:text="FovHack"
+                              android:textColor="#FFFFFF"
+                              android:textSize="18sp" />
+                          <Switch
+                              android:id="@+id/swFov"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content" />
+                      </LinearLayout>
+
+                      <SeekBar
+                          android:id="@+id/fovSeek"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:max="60" />
+                  </LinearLayout>
+
+                  <View
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1"
+                      android:background="#E53935" />
               </LinearLayout>
           </LinearLayout>
           GENEOF
@@ -406,7 +515,6 @@ jobs:
               <string name="stop">Остановить оверлей</string>
               <string name="grant">Выдать разрешение «Поверх других окон»</string>
               <string name="hint">Нажмите на плавающую иконку, чтобы открыть меню. Иконку можно перетаскивать.</string>
-              <string name="speed_title">Скорость</string>
           </resources>
           GENEOF
           mkdir -p app/src/main/res/values
